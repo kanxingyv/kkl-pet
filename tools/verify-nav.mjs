@@ -83,7 +83,8 @@ for (let i = 1; i < track.length; i++) {
   const a = track[i - 1];
   const b = track[i];
   const d = Math.hypot(b.x - a.x, b.y - a.y);
-  const limit = b.clip === "fall" ? 140 : 40;
+  // 采样跨过「下落 → 落地」时，位移发生在下落阶段，按下落上限算（否则会误报跳跃）
+  const limit = a.clip === "fall" || b.clip === "fall" ? 140 : 40;
   if (d > limit) jumps.push({ i, dist: Math.round(d), from: a, to: b });
 }
 

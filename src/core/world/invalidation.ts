@@ -2,11 +2,13 @@ const HOST_ID = "kkl-pet-host";
 /** 最后一次 scroll/resize 之后多久视为「停下」，再统一重探。 */
 const SETTLE_MS = 120;
 
+export type GeometryKind = "scroll" | "resize";
+
 export interface InvalidationHandlers {
   /** DOM 结构变化 → 需要全量重探 */
   onStructural(): void;
-  /** 滚动 / resize 停下 → 全量重探并重锚宠物 */
-  onGeometry(): void;
+  /** 滚动 / resize 停下 → 全量重探（滚动后宠物自己找新位置；resize 只看要不要落回表面） */
+  onGeometry(kind: GeometryKind): void;
 }
 
 /**
@@ -20,6 +22,7 @@ export class Invalidation {
   #mo: MutationObserver | null = null;
   #structTimer = 0;
   #scrollTimer = 0;
+  #resizeTimer = 0;
   #active = false;
 
   constructor(handlers: InvalidationHandlers, root: Element = document.documentElement) {
@@ -53,7 +56,7 @@ export class Invalidation {
     });
 
     addEventListener("scroll", this.#onScroll, { passive: true, capture: true });
-    addEventListener("resize", this.#onScroll, { passive: true });
+    addEventListener("resize", this.#onResize, { passive: true });
   }
 
   stop(): void {
@@ -62,11 +65,13 @@ export class Invalidation {
     this.#mo?.disconnect();
     this.#mo = null;
     removeEventListener("scroll", this.#onScroll, { capture: true });
-    removeEventListener("resize", this.#onScroll);
+    removeEventListener("resize", this.#onResize);
     clearTimeout(this.#structTimer);
     this.#structTimer = 0;
     clearTimeout(this.#scrollTimer);
     this.#scrollTimer = 0;
+    clearTimeout(this.#resizeTimer);
+    this.#resizeTimer = 0;
   }
 
   #scheduleStructural(): void {
@@ -78,16 +83,29 @@ export class Invalidation {
   }
 
   /**
-   * 滚动 / resize 是「滚动停下后再处理」：滚动期间宠物不乱跑，
-   * 停下 SETTLE_MS 后统一重探几何，宠物一次性落到支撑面的新位置。
+   * 滚动 / resize 都是「停下后再处理」：滚动期间宠物不乱跑。
+   * 停下 SETTLE_MS 后触发 onGeometry(kind)：滚动 → 宠物确认站位后自己找新位置走过去；
+   * resize → 只处理它是不是还站在表面上。
    * 用 settle 而不是节流：节流会在滚动过程中每 100ms 把宠物拽一下，视觉上是抖动。
    */
-  #onScroll = (): void => {
+  #onScroll = (e: Event): void => {
     if (!this.#active) return;
+    // 只处理页面滚动；内部可滚动容器（表格、代码块等）滚动不算世界移动
+    const t = e.target;
+    if (t !== document && t !== document.documentElement) return;
     clearTimeout(this.#scrollTimer);
     this.#scrollTimer = setTimeout(() => {
       this.#scrollTimer = 0;
-      if (this.#active) this.#handlers.onGeometry();
+      if (this.#active) this.#handlers.onGeometry("scroll");
+    }, SETTLE_MS) as unknown as number;
+  };
+
+  #onResize = (): void => {
+    if (!this.#active) return;
+    clearTimeout(this.#resizeTimer);
+    this.#resizeTimer = setTimeout(() => {
+      this.#resizeTimer = 0;
+      if (this.#active) this.#handlers.onGeometry("resize");
     }, SETTLE_MS) as unknown as number;
   };
 }

@@ -14,7 +14,7 @@ import { Renderer } from "./render/renderer";
 import type { SkinManifest } from "./skin/schema";
 import { CLIP_IDS, type ClipId } from "./skin/schema";
 import { Invalidation } from "./world/invalidation";
-import type { SurfaceKind } from "./world/types";
+import type { Surface, SurfaceKind } from "./world/types";
 import { World } from "./world/world";
 
 export interface PetOptions {
@@ -29,6 +29,12 @@ export interface PetOptions {
 
 const DEBUG_QUERY = "pet-debug";
 const TELEPORT_TOLERANCE = 1.6;
+/**
+ * 滚动停下后先等页面稳一稳再「自己找新位置」。
+ * 滚动常触发元素揭示/过渡动画（kkl.ltd 作品卡 translateY 16px / 700ms）：
+ * 停稳瞬间量到的表面位置还在动，立刻按它规划路径会让宠物落到旧高度的半空里。
+ */
+const RELOCATE_DELAY_MS = 700;
 
 function randRange(min: number, max: number): number {
   return min + Math.random() * Math.max(1, max - min);
@@ -62,12 +68,15 @@ export class Pet {
   /** pointermove 只写这里，真正的 DOM 写入放到 rAF，避免高频事件把合成器拖住 */
   #dragTarget: { x: number; y: number } | null = null;
   #interactive: boolean;
-  /** 滚动打断了空中腿（climb/fall）：停下后要从当前位置落到下方最近落点，而不是当成站在支撑面上 */
-  #interruptAir = false;
-  #scrolling = false;
-  #scrollIdleTimer = 0;
-  /** 走位期间发生过结构刷新（几何不一定变）：不打断走路，走完再对齐一次 */
-  #pendingReconcile = false;
+  /** 滚动开始前脚下的表面：滚动后的「自己找新位置」避开它，避免又回到原处/原来那张卡 */
+  #scrollOrigin: string | null = null;
+  /** 递增以作废过期的异步「找新位置」流程（再次滚动、拖拽、缩放、外部 walkTo、卸载都会取消） */
+  #relocationId = 0;
+  /** 滚动后没站稳、正在下落：落地完成后继续「自己找新位置」 */
+  #relocateOnLand = false;
+  /** 延迟「找新位置」的定时器与最早开始时刻（等页面过渡动画稳定） */
+  #relocationTimer = 0;
+  #relocateAfter = 0;
 
   #raf = 0;
   #last = 0;
@@ -86,25 +95,28 @@ export class Pet {
   };
 
   /**
-   * 用户开始滚动：立刻停掉正在执行的走位，并保持安静。
-   * 位置不在这里改——等滚动停下后由 Invalidation 的 settle 回调统一重探、重锚。
-   * 空中腿（爬/落）记下标记，停下后按「从当前高度落到下方最近表面」处理。
+   * 用户开始滚动：立刻停掉正在走的路径、保持安静，位置不动（滚动期间原地待命）。
+   * 滚动停下后由 #onWorldGeometry("scroll") 接手：
+   * - 还站在表面上 → 自己挑个新位置，用 walk/climb/fall 走过去（不是对齐到原表面新位置）
+   * - 表面被滚走/移开 → 先从当前位置连续 fall 到落点，落地后再挑新位置走过去
    */
-  #onUserScroll = () => {
+  #onUserScroll = (e: Event) => {
+    // 只响应页面滚动；内部可滚动容器（表格、代码块等）滚动时宠物不受影响、也不换位置
+    const target = e.target;
+    if (target !== document && target !== document.documentElement) return;
     this.#brain.noteUserInput();
-    this.#scrolling = true;
-    clearTimeout(this.#scrollIdleTimer);
-    this.#scrollIdleTimer = setTimeout(() => {
-      this.#scrolling = false;
-    }, 160) as unknown as number;
-
-    if (this.#dragging || this.#runner.done) return;
+    this.#relocationId++;
+    this.#relocateOnLand = false;
+    clearTimeout(this.#relocationTimer);
+    this.#relocationTimer = 0;
+    this.#relocateAfter = 0;
+    if (this.#dragging) return;
+    if (this.#scrollOrigin === null) this.#scrollOrigin = this.#surfaceId;
+    if (this.#runner.done) return;
     const clip = this.#runner.snapshot.clip;
-    this.#interruptAir = clip === "climb" || clip === "fall";
-    this.#pendingReconcile = false;
     this.#runner.stop();
     this.#resolveWalk(false);
-    if (!this.#interruptAir) {
+    if (clip === "walk") {
       // 走得正稳时被滚动打断：原地站住（不要继续播走路动画原地踏步）
       this.#machine.set("idle");
       this.#stateUntil = 0;
@@ -144,7 +156,7 @@ export class Pet {
 
     this.#invalid = new Invalidation({
       onStructural: () => this.#refreshWorld(),
-      onGeometry: () => this.#syncGeometry(),
+      onGeometry: (kind) => this.#onWorldGeometry(kind),
     });
 
     this.#machine.onChange((next) => {
@@ -171,9 +183,8 @@ export class Pet {
       this.#y = snap.y;
       // 用最后一条腿的落点表面，而不是拿坐标去 supportAt 重新猜：
       // 行走途中滚动过一次的话，旧坐标可能已经对应到另一个表面甚至地面，
-      // 之后重锚就会「原地不动」。
+      // 之后的站位判断 / 找新位置就会用错表面。
       this.#surfaceId = snap.surfaceId;
-      this.#interruptAir = false;
       this.#renderer.setPosition(this.#x, this.#y);
       this.#renderer.landSquash();
       this.#renderer.dust();
@@ -182,14 +193,15 @@ export class Pet {
       this.#machine.set("land");
       this.#stateUntil = performance.now() + 300;
 
-      if (this.#pendingReconcile) {
-        this.#pendingReconcile = false;
-        this.#reconcile(false);
-      }
-
       const resolve = this.#walkResolve;
       this.#walkResolve = null;
       resolve?.(true);
+
+      // 滚动后先落地的情况：站稳了，按页面稳定时刻接着找新位置
+      if (this.#relocateOnLand) {
+        this.#relocateOnLand = false;
+        this.#scheduleRelocation();
+      }
     });
   }
 
@@ -262,9 +274,12 @@ export class Pet {
     this.#world.refresh();
     this.#rebuildGraph();
     this.#debug.renderSurfaces(this.#world.surfaces);
-    // 结构 / 路由变化也要重锚；正在滚动时交给滚动 settle 统一处理，避免中途把宠物拽一下。
-    // 正在走位时只做标记，不打断（结构变化常常只是别的元素改了 class / style，几何没动）。
-    if (!this.#scrolling) this.#reconcile(false);
+    // 结构 / 路由变化：不瞬移、也不强制换位置。位置没变就什么都不做；
+    // 只有支撑面被移除/移走（已经不在任何表面顶上了）才从当前位置连续落到最近落点。
+    if (this.#dragging || !this.#runner.done) return;
+    if (this.#standingSupport()) return;
+    this.#relocateOnLand = false;
+    this.#dropToSupport();
   }
 
   #rebuildGraph(): void {
@@ -276,62 +291,57 @@ export class Pet {
   }
 
   /**
-   * 滚动/缩放停稳后：完整重探（新滚进来的表面要能站、滚走的不再能站），重建图，再重锚宠物。
-   * 不做滚动中的节流对齐——那会在滚动过程中把宠物一小段一小段地拽；现在滚动期间原地不动，
-   * 停下后一次性落到支撑面的新位置（用户确认的期望行为）。
+   * 滚动/缩放停下后：完整重探（新滚进来的表面可以站、滚走的不再能站），重建图。
+   * 随后都不瞬移：
+   * - 滚动：先确认宠物还站不站在表面上（不在就从当前位置连续 fall 到落点），
+   *   然后让它自己挑一个新位置，用正常 walk / climb / fall 走过去。
+   * - 缩放：只处理站位（不在表面上就落到落点），不强制换位置。
    */
-  #syncGeometry(): void {
+  #onWorldGeometry(kind: "scroll" | "resize"): void {
     if (this.#destroyed) return;
     this.#world.refresh();
     this.#rebuildGraph();
     this.#debug.renderSurfaces(this.#world.surfaces);
-    // 滚动/缩放停下是几何真的变了：中断正在走的腿并重新锚定
-    this.#reconcile(true);
-  }
 
-  /**
-   * 把宠物重新锚到它的支撑面上。
-   * - 正在拖拽：不动
-   * - 行走被几何变化打断：停腿；走的腿停在脚下表面，爬/落的空中腿转为下落
-   * - 支撑面还在：一次性对齐到它的新 y（滚动结束后的「一跳」）
-   * - 支撑面没了：从当前位置连续落到下方最近落点
-   */
-  #reconcile(interrupt: boolean): void {
-    if (this.#destroyed || this.#dragging) return;
+    if (this.#dragging) {
+      this.#scrollOrigin = null;
+      return;
+    }
 
+    // 旧路径的坐标是按旧世界算的；几何真的变了就停掉（滚动时 onUserScroll 已经停过）
     if (!this.#runner.done) {
-      if (!interrupt) {
-        this.#pendingReconcile = true;
-        return;
-      }
-      this.#pendingReconcile = false;
-      if (this.#runner.snapshot.clip !== "walk") this.#interruptAir = true;
       this.#runner.stop();
       this.#resolveWalk(false);
     }
+    this.#relocationId++;
+    this.#relocateOnLand = false;
+    clearTimeout(this.#relocationTimer);
+    this.#relocationTimer = 0;
+    this.#relocateAfter = 0;
 
-    if (this.#interruptAir) {
-      this.#interruptAir = false;
-      this.#settleAir();
-      return;
-    }
-
-    const support = this.#world.surfaceById(this.#surfaceId);
-    const gone = !support || (support.el ? !support.el.isConnected : false);
-    if (gone) {
-      this.#dropToSupport();
-      return;
-    }
-
-    if (support.kind === "ledge" || support.kind === "inputTop") {
-      this.#y = support.rect.y;
-      this.#renderer.setPosition(this.#x, this.#y);
-      this.#renderer.setShadow(0);
-    }
-
-    if (this.#isMoving(this.#machine.state)) {
+    const standing = this.#settleStanding();
+    if (standing && this.#isMoving(this.#machine.state)) {
       this.#machine.set("idle");
       this.#stateUntil = 0;
+    }
+
+    if (kind === "resize") {
+      this.#scrollOrigin = null;
+      return;
+    }
+
+    if (this.#reduced) {
+      this.#scrollOrigin = null;
+      return;
+    }
+
+    // 滚动停下：不立刻出发——揭示/过渡动画还要几百毫秒才稳。先定下最早出发时刻；
+    // 站稳了就等它到点（#runRelocation），没站住先 fall，落地后 onFinished 接着等/走。
+    this.#relocateAfter = performance.now() + RELOCATE_DELAY_MS;
+    if (standing) {
+      this.#scheduleRelocation();
+    } else {
+      this.#relocateOnLand = true;
     }
   }
 
@@ -339,8 +349,31 @@ export class Pet {
     return st === "walk" || st === "climb" || st === "fall";
   }
 
-  /** 空中被打断（滚动/缩放）后：从当前位置落到下方最近表面，全程 fall，不瞬移。 */
-  #settleAir(): void {
+  /** 当前是否正站在脚下表面的顶边上（surface id 还在、元素还在、顶边就是自己的 y）。 */
+  #standingSupport(): Surface | null {
+    const s = this.#world.surfaceById(this.#surfaceId);
+    if (!s) return null;
+    if (s.kind === "wall") return null;
+    if (s.el && !s.el.isConnected) return null;
+    // 容差极小：表面只要被滚动/布局移开一点，就该走 fall，而不是粘在旧坐标上或瞬移过去
+    return Math.abs(s.rect.y - this.#y) <= 0.75 ? s : null;
+  }
+
+  /**
+   * 确认宠物正站在某个表面上；不在（脚下表面被滚走/移开、或空中被打断）就从当前位置
+   * 连续落到下方最近落点。返回 true 表示现在已站稳（含本来就贴着落点 ≤1px 的情况），
+   * false 表示刚开始下落，落地后由 onFinished 接续。
+   */
+  #settleStanding(): boolean {
+    if (this.#standingSupport()) return true;
+    return !this.#dropToSupport();
+  }
+
+  /**
+   * 从当前位置落到下方最近落点。返回 true 表示已开始 fall 腿；false 表示当前位置
+   * 已经贴着落点（≤1px，例如本来就在地板上），此时直接更新到落点表面。
+   */
+  #dropToSupport(): boolean {
     const landing = this.#world.findLanding(this.#x, this.#y);
     this.#surfaceId = landing.surface.id;
     this.#stateUntil = 0;
@@ -348,10 +381,9 @@ export class Pet {
       this.#y = landing.y;
       this.#renderer.setPosition(this.#x, this.#y);
       this.#renderer.setShadow(0);
-      this.#machine.set("idle");
-      return;
+      return false;
     }
-    this.#machine.set("fall");
+    if (!this.#machine.set("fall")) this.#machine.force("fall");
     this.#runner.start(
       [
         {
@@ -367,38 +399,97 @@ export class Pet {
       this.#y,
       landing.surface.id
     );
+    return true;
   }
 
-  #dropToSupport(): void {
-    const landing = this.#world.findLanding(this.#x, this.#y);
-    this.#surfaceId = landing.surface.id;
-    if (landing.y <= this.#y + 1) {
-      this.#y = landing.y;
-      this.#renderer.setPosition(this.#x, this.#y);
+  /** 安排「自己找新位置」；不早于本轮滚动后的 #relocateAfter（等过渡动画稳定）。 */
+  #scheduleRelocation(): void {
+    if (this.#destroyed || this.#dragging || this.#reduced) return;
+    const now = performance.now();
+    const at = Math.max(this.#relocateAfter, now);
+    clearTimeout(this.#relocationTimer);
+    const wait = Math.max(0, at - now);
+    this.#relocationTimer = setTimeout(() => {
+      this.#relocationTimer = 0;
+      this.#runRelocation();
+    }, wait) as unknown as number;
+  }
+
+  /**
+   * 到点后先重新量一次世界（揭示/过渡动画已稳定），确认宠物还站在表面上；
+   * 不在就先落回落点，落地后再来。站稳后挑目标、用正常路径走过去。
+   */
+  #runRelocation(): void {
+    if (this.#destroyed || this.#dragging || this.#reduced) return;
+    if (!this.#runner.done) {
+      this.#relocateOnLand = true;
       return;
     }
-    this.#machine.set("fall");
-    this.#stateUntil = 0;
-    this.#runner.start(
-      [
-        {
-          type: "fall",
-          surfaceId: landing.surface.id,
-          fromX: this.#x,
-          fromY: this.#y,
-          toX: this.#x,
-          toY: landing.y,
-        },
-      ],
-      this.#x,
-      this.#y,
-      landing.surface.id
-    );
+    this.#world.refresh();
+    this.#rebuildGraph();
+    this.#debug.renderSurfaces(this.#world.surfaces);
+    if (!this.#standingSupport()) {
+      this.#relocateOnLand = true;
+      if (this.#dropToSupport()) return; // 先落回落点；落地后 onFinished 再安排
+      this.#relocateOnLand = false;
+    }
+    if (this.#isMoving(this.#machine.state)) {
+      this.#machine.set("idle");
+      this.#stateUntil = 0;
+    }
+    this.#relocateAfterScroll();
+  }
+
+  /**
+   * 滚动停下后「自己找个新位置」：挑一个目标，用正常路径走过去。
+   * 不直接改坐标；异步循环里如果目标不可达就拉黑换一个。任何新的滚动 / 拖拽 /
+   * 缩放 / 外部 walkTo 都会递增 #relocationId 使这一轮作废。
+   */
+  #relocateAfterScroll(): void {
+    if (this.#destroyed || this.#dragging || this.#reduced) return;
+    if (!this.#runner.done) return;
+    const token = ++this.#relocationId;
+    const origin = this.#scrollOrigin;
+    this.#scrollOrigin = null;
+    void this.#relocateLoop(token, origin);
+  }
+
+  async #relocateLoop(token: number, origin: string | null): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (this.#destroyed || this.#dragging || this.#reduced) return;
+      if (token !== this.#relocationId || !this.#runner.done) return;
+      const target = this.#brain.pickRelocationTarget(this.#context(performance.now()), origin);
+      if (!target) return;
+      const ok = await this.#walkToSurface(target.surfaceId, target.x);
+      if (token !== this.#relocationId) return;
+      if (ok) return;
+      // 目标不可达 / 当前路径失败：拉黑再换一个，别在同一张表面上反复撞
+      this.#brain.blacklistTarget(target.surfaceId, performance.now());
+    }
+  }
+
+  /** 取消尚未完成的「找新位置」流程（外部指令、拖拽、缩放、新滚动、隐藏都会调）。 */
+  #cancelRelocation(): void {
+    this.#relocationId++;
+    this.#relocateOnLand = false;
+    clearTimeout(this.#relocationTimer);
+    this.#relocationTimer = 0;
+    this.#relocateAfter = 0;
+    if (!this.#runner.done) {
+      this.#runner.stop();
+      this.#resolveWalk(false);
+    }
   }
 
   // ── 导航 ──
 
   walkToSurface(surfaceId: string, preferX?: number): Promise<boolean> {
+    // 外部指令（API / 行为决策）重新规划路径：取消可能在跑的滚动后自动重定位，避免两套路径打架
+    this.#cancelRelocation();
+    return this.#walkToSurface(surfaceId, preferX);
+  }
+
+  #walkToSurface(surfaceId: string, preferX?: number): Promise<boolean> {
     const graph = this.#graph;
     if (!graph) return Promise.resolve(false);
     if (this.#dragging) return Promise.resolve(false);
@@ -498,11 +589,9 @@ export class Pet {
 
     this.#stateUntil = 0;
     this.#brain.resetIdle();
-    this.#pendingReconcile = false;
 
     return new Promise<boolean>((resolve) => {
       this.#walkResolve = resolve;
-      this.#interruptAir = false;
       // 从坐/睡/挥手等状态被叫起来也是合法路径；万一表里没覆盖到，强制对齐避免状态与腿脱节
       if (!this.#machine.set("walk")) this.#machine.force("walk");
       this.#runner.start(legs, this.#x, this.#y, this.#surfaceId);
@@ -514,14 +603,13 @@ export class Pet {
   #beginDrag(): void {
     this.#dragging = true;
     this.#dragTarget = null;
-    this.#pendingReconcile = false;
-    this.#runner.stop();
+    this.#scrollOrigin = null;
+    this.#cancelRelocation();
     this.#stateUntil = 0;
     this.#renderer.setDragging(true);
     this.#renderer.setShadow(0);
     this.#machine.force("drag");
     this.#brain.noteUserInput();
-    this.#resolveWalk(false);
   }
 
   #endDrag(x: number, y: number, vx: number, vy: number): void {
@@ -570,7 +658,16 @@ export class Pet {
   // ── 决策 ──
 
   #think(now: number): void {
-    const ctx: BrainContext = {
+    const intent = this.#brain.decide(this.#context(now));
+    if (!intent) {
+      this.#brain.noteIdleSince(now);
+      return;
+    }
+    this.#execute(intent);
+  }
+
+  #context(now: number): BrainContext {
+    return {
       now,
       state: this.#machine.state,
       x: this.#x,
@@ -580,13 +677,6 @@ export class Pet {
       world: this.#world,
       behaviors: this.#manifest.behaviors,
     };
-
-    const intent = this.#brain.decide(ctx);
-    if (!intent) {
-      this.#brain.noteIdleSince(now);
-      return;
-    }
-    this.#execute(intent);
   }
 
   #execute(intent: Intent): void {
@@ -677,10 +767,10 @@ export class Pet {
 
   #clampToViewport(): void {
     const halfW = this.#displayHeight / 2;
-    const { w, h } = this.#world.viewport;
+    const w = window.innerWidth;
     this.#x = Math.min(Math.max(this.#x, halfW), Math.max(halfW, w - halfW));
-    this.#y = Math.min(this.#y, h);
-    this.#syncGeometry();
+    // y 不在这里改：resize 停下后 #onWorldGeometry("resize") 会检查是否还站在表面上，
+    // 不在了就从当前位置连续 fall / 贴到新地板，而不是瞬移。
   }
 
   #resolveWalk(ok: boolean): void {
@@ -773,9 +863,11 @@ export class Pet {
   };
 
   hide(): void {
-    clearTimeout(this.#scrollIdleTimer);
-    this.#scrollIdleTimer = 0;
-    this.#scrolling = false;
+    this.#relocationId++;
+    this.#relocateOnLand = false;
+    clearTimeout(this.#relocationTimer);
+    this.#relocationTimer = 0;
+    this.#relocateAfter = 0;
     this.#renderer.show(false);
     this.#stop();
     this.#invalid.stop();
@@ -793,8 +885,12 @@ export class Pet {
   destroy(): void {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    this.#relocationId++;
+    this.#relocateOnLand = false;
+    clearTimeout(this.#relocationTimer);
+    this.#relocationTimer = 0;
+    this.#relocateAfter = 0;
     this.#stop();
-    clearTimeout(this.#scrollIdleTimer);
     this.#runner.stop();
     this.#invalid.stop();
     this.#offRoute?.();

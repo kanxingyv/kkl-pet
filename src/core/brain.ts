@@ -159,4 +159,73 @@ export class Brain {
     const pick = pool[Math.floor(Math.random() * pool.length)];
     return { surfaceId: pick.surfaceId, x: pick.x };
   }
+
+  /**
+   * 滚动停下后的「自己找个新位置」。
+   *
+   * 只挑目标（surfaceId + 目标 x），不移动宠物——Pet 会用正常的 walk / climb / fall
+   * 连续走过去。候选规则和随机漫游一致（可见 ledge、minTravelPx..700px、黑名单、
+   * 偏向近处），另外：
+   * - 排除当前站着的表面与滚动前所在的表面（originSurfaceId），不回到原地/原来那张卡
+   * - 始终带一个「地板上的新落点」（离当前位置 160–420px）：没有别的表面、
+   *   或者想下地时都能换个位置，不会因为没地方去而原地不动
+   */
+  pickRelocationTarget(
+    ctx: BrainContext,
+    originSurfaceId: string | null
+  ): { surfaceId: string; x: number } | null {
+    const minTravel = ctx.behaviors.minTravelPx;
+    const exclude = new Set<string>([ctx.surfaceId]);
+    if (originSurfaceId) exclude.add(originSurfaceId);
+    // 「原来站的那块地方」：滚动后 origin 表面的新位置。同顶边、横向重叠的其它表面
+    // （比如同一张卡内部被去重后剩下的兄弟表面）也算原处，避免又走回同一张卡上。
+    const origin = originSurfaceId ? ctx.world.surfaceById(originSurfaceId) : undefined;
+    const atOriginSpot = (s: { rect: { x: number; y: number; w: number } }): boolean => {
+      if (!origin) return false;
+      const o = origin.rect;
+      const r = s.rect;
+      const overlap = Math.min(o.x + o.w, r.x + r.w) - Math.max(o.x, r.x);
+      return overlap > 0 && Math.abs(o.y - r.y) <= 4;
+    };
+
+    const candidates: Array<{ surfaceId: string; x: number; d: number }> = [];
+    for (const s of ctx.world.ledges) {
+      if (exclude.has(s.id) || atOriginSpot(s)) continue;
+      const until = this.#blacklist.get(s.id) ?? 0;
+      if (until > ctx.now) continue;
+      const cx = s.rect.x + s.rect.w / 2;
+      const d = Math.abs(cx - ctx.x) + Math.abs(s.rect.y - ctx.y);
+      if (d < minTravel) continue;
+      // 和随机漫游一样：太远的目标会变成十几秒的爬墙
+      if (d > 700) continue;
+      candidates.push({ surfaceId: s.id, x: cx, d });
+    }
+
+    // 地板上的新落点：左右随机偏一段，尽量避开原地
+    const floor = ctx.world.floor;
+    const margin = Math.min(60, Math.max(24, ctx.world.viewport.w * 0.08));
+    const lo = margin;
+    const hi = Math.max(margin, ctx.world.viewport.w - margin);
+    const minFloorMove = Math.min(minTravel, Math.max(20, (hi - lo) / 2));
+    const span = Math.max(minFloorMove, 160 + Math.random() * 260);
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    let fx = ctx.x + dir * span;
+    if (fx < lo || fx > hi) fx = ctx.x - dir * span;
+    fx = Math.min(Math.max(fx, lo), hi);
+    if (Math.abs(fx - ctx.x) >= minFloorMove) {
+      candidates.push({
+        surfaceId: floor.id,
+        x: fx,
+        d: Math.abs(fx - ctx.x) + Math.abs(floor.rect.y - ctx.y),
+      });
+    }
+
+    if (candidates.length === 0) return null;
+
+    // 偏向近处：最近 5 个里随机一个
+    candidates.sort((a, b) => a.d - b.d);
+    const pool = candidates.slice(0, Math.min(5, candidates.length));
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    return { surfaceId: pick.surfaceId, x: pick.x };
+  }
 }

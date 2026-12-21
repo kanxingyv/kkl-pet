@@ -89,7 +89,7 @@ export class StateMachine {
   }
 
   set(next: StateName): boolean {
-    // 状态没变不是非法转移：tick 每帧按当前腿设置状态、scroller 重锚都会重复设同一状态。
+    // 状态没变不是非法转移：tick 每帧按当前腿设置状态、滚动后重新起步都会重复设同一状态。
     if (next === this.#state) return false;
     if (!this.can(next)) {
       if (typeof console !== "undefined") {

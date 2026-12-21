@@ -25,12 +25,18 @@
 - 左右视口边缘：整条可攀爬的墙
 - 不可达的目标**直接放弃**（进 30 秒黑名单），不是「想办法挪过去」
 
-**两个写明的例外**：
+**唯一写明的例外**：`prefers-reduced-motion` 用户拖拽松手后直接落地面（写在 `docs/api.md`）。
 
-- **滚动/缩放停下后的重对齐**（用户 2026-12-21 确认的期望行为）：宠物是视口居民，滚动期间原地待命；停下后若还站在某个表面上，一次性对齐到该表面的新位置——不这样做就是用户报的「原地不动」。表面滚出视口时仍是从当前位置连续 fall 到下一落点。滚动中被打断的空中腿也改为 fall
-- `prefers-reduced-motion` 用户拖拽松手后直接落地面（写在 `docs/api.md`）
+滚动 / 缩放 / 结构变化一律不瞬移：`pet.ts` 不在这些路径上直接改 `#y` 去对齐支撑面——那正是用户第二轮否掉的「滚动后又瞬移到对应位置」。滚动后的正确流程：
 
-`src/core/pet.ts` 的 `#tick` 里有防退化断言：任何一帧的单帧位移超过物理上限就报 `PET_E_TELEPORT`。这条断言抓到过真实的 bug（climb 到顶时横移 28px）。它只看 runner 的位移段，滚动重对齐不走 runner。
+1. 滚动中原地待命，停掉正在走的路径（走着的腿停在原地；空中的腿等 settle 时从当前高度 fall 到落点）
+2. 停下 120ms（`Invalidation` 的 settle 防抖）后确认站位：不在任何表面上就从当前位置连续 fall 到下方最近落点
+3. 等页面过渡动画稳定（`RELOCATE_DELAY_MS` 700ms；kkl.ltd 作品卡揭示是 translateY 16px / 700ms，动画中途量到的表面高度是旧的，按它规划会落到旧高度）
+4. 重探世界、重建图，`Brain.pickRelocationTarget` 挑一个**新**位置（附近可见表面 / 地板另一段；排除当前与滚动前所在表面），再用正常 walk / climb / fall 走过去
+
+缩放/结构/路由变化只处理站位（不在表面上才落回），不强制换位置。内部可滚动容器的滚动不算页面滚动（两端都只认 `e.target === document` 的 scroll）。
+
+`src/core/pet.ts` 的 `#tick` 里有防退化断言：任何一帧的单帧位移超过物理上限就报 `PET_E_TELEPORT`。这条断言抓到过真实的 bug（climb 到顶时横移 28px）。它只看 runner 的位移段；其余路径不允许直接改坐标（只有「已贴着落点 ≤1px」的贴地修正）。
 
 状态机：一条路径可能连续换腿（walk → climb → fall → walk），状态表必须允许这些互转、允许从 sit/peek/wave/sleep 被叫起来、允许任意状态落/掉；同一个状态重复 `set` 要静默忽略（tick 每帧都在设）。以前表太窄，出现「sit 状态在往下掉」「fall 后卡在 fall clip」和几千条非法转移告警。
 
@@ -91,7 +97,7 @@ node tools/verify.mjs http://127.0.0.1:5180/ out.png 1440 900
 node tools/verify-nav.mjs      # 导航、路径、零瞬移
 node tools/verify-behavior.mjs # 15 秒自动行为 + 拖拽 + 表单安全
 node tools/verify-site.mjs     # 三档宽度 + Alt+P + 持久化
-node tools/verify-scroll.mjs http://127.0.0.1:5181/  # 滚动对齐/表面滚走/打断行走/竖直攀爬（先起 serve-web）
+node tools/verify-scroll.mjs http://127.0.0.1:5181/  # 滚动后自己找新位置/竖直攀爬/打断/防瞬移（先起 serve-web）
 node tools/verify-ext.mjs      # 装扩展实测（会弹真实浏览器窗口）
 
 node scripts/sync-to-web.mjs   # 同步到 ../kkl-web/assets/pet/
@@ -127,11 +133,14 @@ QA 会检查脚底漂移，阈值按动作区分（`07-qa.mjs` 的 `LIMITS`）�
 | 首屏出现两只鸟 | 宠物初始位置与主站海报同侧 | 改成底部中偏右（`viewW * 0.72`） |
 | 窄屏宠物压住正文 | 162px 在 390 屏上占 1/4 | `displayHeight = min(162, innerWidth * 0.24)` |
 | 走路像斜着滑 | 攀爬边从任意源节点连到目标边缘，dx 可达几百像素，时长却只按 dy 算 | 只在两侧都能落脚的同一 x 插端口节点，竖直 climb；exec 时长也兜底计入 dx |
-| 滚动后原地不动 / 半空冻结 / 莫名掉落 | 结构重探换了新 surface id，宠物 `#surfaceId` 失效；`onFinished` 用旧坐标 `supportAt` 猜表面 | `World.refresh` 按元素复用 id；`onFinished` 用 `snap.surfaceId`；滚动 settle 后统一重探并重锚 |
+| 滚动后原地不动 / 半空冻结 / 莫名掉落 | 结构重探换了新 surface id，宠物 `#surfaceId` 失效；`onFinished` 用旧坐标 `supportAt` 猜表面 | `World.refresh` 按元素复用 id；`onFinished` 用 `snap.surfaceId`；滚动后确认站位（不在表面上就 fall），再自己挑新位置走 |
 | 坐着/走路时错播 fall，告警刷屏 | 状态表没覆盖多腿序列与 sit 起身；同状态 set 也报非法 | 允许 walk/climb/fall 互转、任意状态 fall/idle；同状态静默 |
-| 滚动时宠物一小段一小段被拽 | 100ms 节流对齐，滚动过程中反复改 y | 改成 120ms settle 防抖；滚动中停腿待命，停下后一次性对齐（见 `verify-scroll.mjs`） |
+| 滚动时宠物一小段一小段被拽 | 100ms 节流对齐，滚动过程中反复改 y | 改成 120ms settle 防抖；滚动中停腿待命；停下后先落位/等动画稳定，再自己走 |
+| 滚动后「一跳」对齐到原卡片新位置 | 为修「原地不动」在 settle 时直接 `#y = support.rect.y` | 这是瞬移，用户否掉：改成 `Brain.pickRelocationTarget` 挑新位置 + 正常 walk/climb/fall 过去 |
+| 落到旧高度、嵌在卡片顶上几像素 | 揭示动画（translateY 16px/700ms）中途量表面并规划路径，到达时表面已移走 | settle 后等 `RELOCATE_DELAY_MS` 再重探/重建图/挑目标；`verify-scroll` 会查终点是否真在元素顶边 |
+| 滚动内部表格也触发宠物换位置 | capture scroll 把内部容器滚动也当成页面滚动 | `Pet` 与 `Invalidation` 都只处理 `e.target === document` 的 scroll |
 | 宠物爬到屏幕外 | 探测放进顶边已滚出屏幕上方的元素（y 为负） | probe / sync 只收顶边在 `[0, viewH)` 的表面 |
-| 滚动中行走被无关 DOM 变动打断 | 结构刷新（哪怕只是别的元素改 class/style）也当成几何变化停腿 | `refreshWorld` 只标记 `#pendingReconcile`，走完再对齐；只有滚动/缩放 settle 才打断 |
+| 滚动中行走被无关 DOM 变动打断 | 结构刷新（哪怕只是别的元素改 class/style）也当成几何变化停腿 | `refreshWorld` 只刷新世界/图，不打断走路；只有滚动/缩放 settle 才停腿；停腿后由滚动流程接管 |
 
 ## 约定
 
