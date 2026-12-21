@@ -36,21 +36,25 @@ export const STATE_CLIP: Record<StateName, ClipId | null> = {
 
 /**
  * 允许的状态转移。
- * 刻意写窄：非法转移直接拒绝并告警，避免以后加功能时出现「从 off 直接跳 walk」这类脏状态。
+ *
+ * 行走是一串腿（walk → climb → fall → walk …），每换一条腿状态就会跟着切；
+ * 所以 walk / climb / fall 之间必须互相可达。另外从 sit / peek / wave / jump / sleep
+ * 被用户操作或 API 打断重新起身也是正常路径；落地后可以直接播 peek 等动作。
+ * 仍然禁止 boot/off 与未知状态之间的跳转。
  */
 const TRANSITIONS: Record<StateName, readonly StateName[]> = {
   boot: ["idle", "off"],
   off: ["boot", "idle"],
   idle: ["walk", "climb", "fall", "land", "sit", "sleep", "peek", "wave", "jump", "drag", "off"],
-  walk: ["idle", "climb", "fall", "drag", "off"],
-  climb: ["idle", "fall", "drag", "off"],
-  fall: ["land", "drag", "off"],
-  land: ["idle", "sit", "drag", "off"],
-  sit: ["idle", "peek", "sleep", "wave", "drag", "off"],
-  sleep: ["idle", "drag", "off"],
-  peek: ["idle", "drag", "off"],
-  wave: ["idle", "drag", "off"],
-  jump: ["idle", "fall", "drag", "off"],
+  walk: ["idle", "climb", "fall", "land", "drag", "off"],
+  climb: ["idle", "walk", "fall", "land", "drag", "off"],
+  fall: ["idle", "walk", "climb", "land", "drag", "off"],
+  land: ["idle", "walk", "climb", "fall", "sit", "sleep", "peek", "wave", "jump", "drag", "off"],
+  sit: ["idle", "walk", "climb", "fall", "land", "sleep", "peek", "wave", "jump", "drag", "off"],
+  sleep: ["idle", "walk", "climb", "fall", "land", "drag", "off"],
+  peek: ["idle", "walk", "climb", "fall", "land", "wave", "jump", "drag", "off"],
+  wave: ["idle", "walk", "climb", "fall", "land", "peek", "jump", "drag", "off"],
+  jump: ["idle", "walk", "climb", "fall", "land", "drag", "off"],
   drag: ["fall", "idle", "off"],
 };
 
@@ -85,6 +89,8 @@ export class StateMachine {
   }
 
   set(next: StateName): boolean {
+    // 状态没变不是非法转移：tick 每帧按当前腿设置状态、scroller 重锚都会重复设同一状态。
+    if (next === this.#state) return false;
     if (!this.can(next)) {
       if (typeof console !== "undefined") {
         console.warn(`[kkl-pet] illegal transition ${this.#state} → ${next}`);

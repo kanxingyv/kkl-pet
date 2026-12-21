@@ -72,7 +72,11 @@ export function probeSurfaces(config: ProbeConfig = {}): {
     // 0×0 视为不可见，剪掉整棵子树（display:none 的典型特征）
     if (r.width === 0 && r.height === 0) continue;
 
-    const inViewport = r.bottom > 0 && r.top < viewportH && r.right > 0 && r.left < viewportW;
+    // 顶边必须在视口内：顶边已经滚出屏幕上方的元素不能当站立面（原来的 r.bottom > 0 会让
+    // 那些元素的顶边 y 为负，探测出「幽灵表面」，宠物沿墙爬到屏幕外 / 被卡片带出视口）。
+    // 元素底部可以延伸到视口下方（大卡片、整段容器都只露出上半截）。
+    const topVisible = r.top >= 0 && r.top < viewportH;
+    const inViewport = topVisible && r.right > 0 && r.left < viewportW;
 
     if (inViewport && r.width >= cfg.minWidth && r.height >= cfg.minHeight) {
       const isInput = el.matches(INPUT_SELECTOR);

@@ -3,16 +3,28 @@ export type Leg =
   | { type: "walk"; surfaceId: string; y: number; fromX: number; toX: number }
   | {
       type: "climb";
+      /** 目标表面（爬到顶后站上去的那一面） */
       surfaceId: string;
       /** 起爬的横向位置 */
       fromX: number;
-      /** 爬到顶的横向位置。两者不同则表现为斜爬，避免到顶瞬间横移 */
+      /**
+       * 爬到顶的横向位置。图里构造的攀爬都是竖直的（fromX === toX）：
+       * 斜着横移几百像素看起来像「斜着走」，历史版本踩过这个坑。
+       */
       toX: number;
       fromY: number;
       toY: number;
       dir: "up" | "down";
     }
-  | { type: "fall"; fromX: number; fromY: number; toX: number; toY: number }
+  | {
+      type: "fall";
+      /** 落点表面（落到它顶面） */
+      surfaceId: string;
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+    }
   | { type: "pause"; ms: number };
 
 export interface NavNode {

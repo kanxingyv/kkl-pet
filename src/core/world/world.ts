@@ -8,8 +8,9 @@ const WALL_INSET = 4;
  * 世界模型：视口即世界。
  *
  * 滚动时宠物不跟随内容——它是屏幕上的陪伴者。
- * 但站在某个表面上时，每帧把 y 对齐该表面（骑乘 carry），
- * 表面滚走则立刻 fall，这样既不掉进虚空也不「粘」在半空。
+ * 滚动停下后由 Pet 调用 refresh() 重探，并把宠物一次性对齐到支撑面的新位置（骑乘 carry）；
+ * 支撑面滚出视口 / 元素消失则 fall，这样既不掉进虚空也不「粘」在半空。
+ * 滚动过程中不做任何位置变更（见 Invalidation 的 settle 防抖）。
  */
 export class World {
   #ledges: Surface[] = [];
@@ -101,46 +102,24 @@ export class World {
     this.#all = [this.#floor, this.#wallLeft, this.#wallRight, ...this.#ledges];
   }
 
-  /** 全量重探（初次 / SPA 路由 / 结构剧变）。 */
+  /** 全量重探（初次 / SPA 路由 / 滚动停下 / 结构剧变）。 */
   refresh(): ProbeStats {
     const { surfaces, stats } = probeSurfaces();
+    // 按元素复用旧 surface id：Pet.#surfaceId 与已建好的导航图都按 id 引用表面。
+    // 每次重探都换新 id 会让宠物瞬间「失去支撑」，在滚动/滚动揭示触发重探时表现为
+    // 莫名下落、原地不动或跳一下。
+    const prevIds = new Map<Element, string>();
+    for (const s of this.#ledges) if (s.el) prevIds.set(s.el, s.id);
+    for (const s of surfaces) {
+      if (!s.el) continue;
+      const kept = prevIds.get(s.el);
+      if (kept) s.id = kept;
+    }
     this.#ledges = surfaces;
     this.#rebuild();
     this.#stats = stats;
     this.#version++;
     return stats;
-  }
-
-  /**
-   * 只更新几何，不重新 DFS。滚动与 resize 走这里。
-   * 返回 true 表示表面上剩得太少，调用方应安排一次全量重探。
-   */
-  syncRects(): boolean {
-    const viewH = window.innerHeight;
-    const viewW = window.innerWidth;
-    const changedViewport = viewH !== this.#viewH || viewW !== this.#viewW;
-
-    const kept: Surface[] = [];
-    for (const s of this.#ledges) {
-      const el = s.el;
-      if (!el || !el.isConnected) continue;
-
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) continue;
-      if (r.bottom <= 0 || r.top >= viewH) continue;
-
-      s.rect = { x: r.left, y: r.top, w: r.width, h: 1 };
-      s.area = r.width * r.height;
-      if (s.fieldRect) s.fieldRect = { x: r.left, y: r.top, w: r.width, h: r.height };
-      kept.push(s);
-    }
-
-    this.#ledges = kept;
-    if (changedViewport) this.#rebuild();
-    else this.#all = [this.#floor, this.#wallLeft, this.#wallRight, ...this.#ledges];
-
-    this.#version++;
-    return this.#ledges.length < 10;
   }
 
   /** 把表面集合按 x 坐标找出来（用于「我现在站在哪」）。 */

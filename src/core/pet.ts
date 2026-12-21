@@ -62,6 +62,12 @@ export class Pet {
   /** pointermove 只写这里，真正的 DOM 写入放到 rAF，避免高频事件把合成器拖住 */
   #dragTarget: { x: number; y: number } | null = null;
   #interactive: boolean;
+  /** 滚动打断了空中腿（climb/fall）：停下后要从当前位置落到下方最近落点，而不是当成站在支撑面上 */
+  #interruptAir = false;
+  #scrolling = false;
+  #scrollIdleTimer = 0;
+  /** 走位期间发生过结构刷新（几何不一定变）：不打断走路，走完再对齐一次 */
+  #pendingReconcile = false;
 
   #raf = 0;
   #last = 0;
@@ -69,7 +75,6 @@ export class Pet {
   #destroyed = false;
   #reduced: boolean;
   #displayHeight: number;
-  #footOffset = 0;
 
   #walkResolve: ((ok: boolean) => void) | null = null;
   #offRoute: (() => void) | null = null;
@@ -80,7 +85,31 @@ export class Pet {
     this.#renderer.setPosition(this.#x, this.#y);
   };
 
-  #onUserScroll = () => this.#brain.noteUserInput();
+  /**
+   * 用户开始滚动：立刻停掉正在执行的走位，并保持安静。
+   * 位置不在这里改——等滚动停下后由 Invalidation 的 settle 回调统一重探、重锚。
+   * 空中腿（爬/落）记下标记，停下后按「从当前高度落到下方最近表面」处理。
+   */
+  #onUserScroll = () => {
+    this.#brain.noteUserInput();
+    this.#scrolling = true;
+    clearTimeout(this.#scrollIdleTimer);
+    this.#scrollIdleTimer = setTimeout(() => {
+      this.#scrolling = false;
+    }, 160) as unknown as number;
+
+    if (this.#dragging || this.#runner.done) return;
+    const clip = this.#runner.snapshot.clip;
+    this.#interruptAir = clip === "climb" || clip === "fall";
+    this.#pendingReconcile = false;
+    this.#runner.stop();
+    this.#resolveWalk(false);
+    if (!this.#interruptAir) {
+      // 走得正稳时被滚动打断：原地站住（不要继续播走路动画原地踏步）
+      this.#machine.set("idle");
+      this.#stateUntil = 0;
+    }
+  };
 
   constructor(host: Host, manifest: SkinManifest, opts: PetOptions = {}) {
     this.#host = host;
@@ -140,7 +169,11 @@ export class Pet {
       const snap = this.#runner.snapshot;
       this.#x = snap.x;
       this.#y = snap.y;
-      this.#surfaceId = this.#world.supportAt(this.#x, this.#y).id;
+      // 用最后一条腿的落点表面，而不是拿坐标去 supportAt 重新猜：
+      // 行走途中滚动过一次的话，旧坐标可能已经对应到另一个表面甚至地面，
+      // 之后重锚就会「原地不动」。
+      this.#surfaceId = snap.surfaceId;
+      this.#interruptAir = false;
       this.#renderer.setPosition(this.#x, this.#y);
       this.#renderer.landSquash();
       this.#renderer.dust();
@@ -149,15 +182,15 @@ export class Pet {
       this.#machine.set("land");
       this.#stateUntil = performance.now() + 300;
 
+      if (this.#pendingReconcile) {
+        this.#pendingReconcile = false;
+        this.#reconcile(false);
+      }
+
       const resolve = this.#walkResolve;
       this.#walkResolve = null;
       resolve?.(true);
     });
-
-    const pr = manifest.canvas.pixelRatio || 1;
-    const canvasCssH = manifest.canvas.height / pr;
-    const anchorCssY = manifest.anchor.y / pr;
-    this.#footOffset = (canvasCssH - anchorCssY) * (this.#displayHeight / canvasCssH);
   }
 
   get state(): {
@@ -229,6 +262,9 @@ export class Pet {
     this.#world.refresh();
     this.#rebuildGraph();
     this.#debug.renderSurfaces(this.#world.surfaces);
+    // 结构 / 路由变化也要重锚；正在滚动时交给滚动 settle 统一处理，避免中途把宠物拽一下。
+    // 正在走位时只做标记，不打断（结构变化常常只是别的元素改了 class / style，几何没动）。
+    if (!this.#scrolling) this.#reconcile(false);
   }
 
   #rebuildGraph(): void {
@@ -239,35 +275,121 @@ export class Pet {
     });
   }
 
+  /**
+   * 滚动/缩放停稳后：完整重探（新滚进来的表面要能站、滚走的不再能站），重建图，再重锚宠物。
+   * 不做滚动中的节流对齐——那会在滚动过程中把宠物一小段一小段地拽；现在滚动期间原地不动，
+   * 停下后一次性落到支撑面的新位置（用户确认的期望行为）。
+   */
   #syncGeometry(): void {
     if (this.#destroyed) return;
-    const sparse = this.#world.syncRects();
-    if (sparse) {
-      this.#world.refresh();
-      this.#rebuildGraph();
-    }
+    this.#world.refresh();
+    this.#rebuildGraph();
     this.#debug.renderSurfaces(this.#world.surfaces);
+    // 滚动/缩放停下是几何真的变了：中断正在走的腿并重新锚定
+    this.#reconcile(true);
+  }
 
-    if (this.#dragging || !this.#runner.done) return;
+  /**
+   * 把宠物重新锚到它的支撑面上。
+   * - 正在拖拽：不动
+   * - 行走被几何变化打断：停腿；走的腿停在脚下表面，爬/落的空中腿转为下落
+   * - 支撑面还在：一次性对齐到它的新 y（滚动结束后的「一跳」）
+   * - 支撑面没了：从当前位置连续落到下方最近落点
+   */
+  #reconcile(interrupt: boolean): void {
+    if (this.#destroyed || this.#dragging) return;
+
+    if (!this.#runner.done) {
+      if (!interrupt) {
+        this.#pendingReconcile = true;
+        return;
+      }
+      this.#pendingReconcile = false;
+      if (this.#runner.snapshot.clip !== "walk") this.#interruptAir = true;
+      this.#runner.stop();
+      this.#resolveWalk(false);
+    }
+
+    if (this.#interruptAir) {
+      this.#interruptAir = false;
+      this.#settleAir();
+      return;
+    }
 
     const support = this.#world.surfaceById(this.#surfaceId);
-    const gone = !support || (support.kind === "ledge" && !support.el?.isConnected);
-
+    const gone = !support || (support.el ? !support.el.isConnected : false);
     if (gone) {
       this.#dropToSupport();
-    } else if (support && support.kind !== "wall" && support.kind !== "floor") {
+      return;
+    }
+
+    if (support.kind === "ledge" || support.kind === "inputTop") {
       this.#y = support.rect.y;
       this.#renderer.setPosition(this.#x, this.#y);
+      this.#renderer.setShadow(0);
     }
+
+    if (this.#isMoving(this.#machine.state)) {
+      this.#machine.set("idle");
+      this.#stateUntil = 0;
+    }
+  }
+
+  #isMoving(st: StateName): boolean {
+    return st === "walk" || st === "climb" || st === "fall";
+  }
+
+  /** 空中被打断（滚动/缩放）后：从当前位置落到下方最近表面，全程 fall，不瞬移。 */
+  #settleAir(): void {
+    const landing = this.#world.findLanding(this.#x, this.#y);
+    this.#surfaceId = landing.surface.id;
+    this.#stateUntil = 0;
+    if (landing.y <= this.#y + 1) {
+      this.#y = landing.y;
+      this.#renderer.setPosition(this.#x, this.#y);
+      this.#renderer.setShadow(0);
+      this.#machine.set("idle");
+      return;
+    }
+    this.#machine.set("fall");
+    this.#runner.start(
+      [
+        {
+          type: "fall",
+          surfaceId: landing.surface.id,
+          fromX: this.#x,
+          fromY: this.#y,
+          toX: this.#x,
+          toY: landing.y,
+        },
+      ],
+      this.#x,
+      this.#y,
+      landing.surface.id
+    );
   }
 
   #dropToSupport(): void {
     const landing = this.#world.findLanding(this.#x, this.#y);
     this.#surfaceId = landing.surface.id;
-    if (landing.y <= this.#y + 1) return;
+    if (landing.y <= this.#y + 1) {
+      this.#y = landing.y;
+      this.#renderer.setPosition(this.#x, this.#y);
+      return;
+    }
     this.#machine.set("fall");
+    this.#stateUntil = 0;
     this.#runner.start(
-      [{ type: "fall", fromX: this.#x, fromY: this.#y, toX: this.#x, toY: landing.y }],
+      [
+        {
+          type: "fall",
+          surfaceId: landing.surface.id,
+          fromX: this.#x,
+          fromY: this.#y,
+          toX: this.#x,
+          toY: landing.y,
+        },
+      ],
       this.#x,
       this.#y,
       landing.surface.id
@@ -338,7 +460,17 @@ export class Pet {
       if (hit) return hit.id;
       node = node.parentElement;
     }
-    return null;
+    // 去重会把「包含同顶边子元素」的父容器丢掉（例如作品卡本身）。
+    // 这时取它内部与它同顶边的代表表面；否则会一路往上匹配到 main / section
+    // 这类整页容器，把宠物指到屏幕顶边甚至视口外。
+    const top = el.getBoundingClientRect().top;
+    let best: { id: string; area: number } | null = null;
+    for (const s of this.#world.ledges) {
+      if (!s.el || s.el === el || !el.contains(s.el)) continue;
+      if (Math.abs(s.rect.y - top) > 3) continue;
+      if (!best || s.area > best.area) best = { id: s.id, area: s.area };
+    }
+    return best?.id ?? null;
   }
 
   #nearestNode(surfaceId: string, x: number): number {
@@ -366,10 +498,13 @@ export class Pet {
 
     this.#stateUntil = 0;
     this.#brain.resetIdle();
+    this.#pendingReconcile = false;
 
     return new Promise<boolean>((resolve) => {
       this.#walkResolve = resolve;
-      this.#machine.set("walk");
+      this.#interruptAir = false;
+      // 从坐/睡/挥手等状态被叫起来也是合法路径；万一表里没覆盖到，强制对齐避免状态与腿脱节
+      if (!this.#machine.set("walk")) this.#machine.force("walk");
       this.#runner.start(legs, this.#x, this.#y, this.#surfaceId);
     });
   }
@@ -379,6 +514,7 @@ export class Pet {
   #beginDrag(): void {
     this.#dragging = true;
     this.#dragTarget = null;
+    this.#pendingReconcile = false;
     this.#runner.stop();
     this.#stateUntil = 0;
     this.#renderer.setDragging(true);
@@ -414,7 +550,16 @@ export class Pet {
 
     this.#machine.force("fall");
     this.#runner.start(
-      [{ type: "fall", fromX: cx, fromY: cy, toX: tx, toY: landing.y }],
+      [
+        {
+          type: "fall",
+          surfaceId: landing.surface.id,
+          fromX: cx,
+          fromY: cy,
+          toX: tx,
+          toY: landing.y,
+        },
+      ],
       cx,
       cy,
       landing.surface.id
@@ -525,7 +670,8 @@ export class Pet {
     const viewW = window.innerWidth;
     const wanted = viewW * 0.72;
     this.#x = Math.max(halfW + 12, Math.min(viewW - halfW - 12, wanted));
-    this.#y = window.innerHeight - this.#footOffset;
+    // 与地板表面 / 所有 walk 腿的 y 口径一致：脚底锚点就是视口底边（画布下方 12px 是透明留白）。
+    this.#y = this.#world.floor.rect.y;
     this.#surfaceId = "floor";
   }
 
@@ -533,7 +679,7 @@ export class Pet {
     const halfW = this.#displayHeight / 2;
     const { w, h } = this.#world.viewport;
     this.#x = Math.min(Math.max(this.#x, halfW), Math.max(halfW, w - halfW));
-    this.#y = Math.min(this.#y, h - this.#footOffset);
+    this.#y = Math.min(this.#y, h);
     this.#syncGeometry();
   }
 
@@ -609,9 +755,9 @@ export class Pet {
       this.#renderer.setFlip(snap.dx < -0.5);
 
       const clip = snap.clip;
-      if (clip === "walk") this.#machine.set("walk");
-      else if (clip === "climb") this.#machine.set("climb");
-      else if (clip === "fall") this.#machine.set("fall");
+      if (clip === "walk" && this.#machine.state !== "walk") this.#machine.set("walk");
+      else if (clip === "climb" && this.#machine.state !== "climb") this.#machine.set("climb");
+      else if (clip === "fall" && this.#machine.state !== "fall") this.#machine.set("fall");
     } else {
       if (this.#stateUntil && now >= this.#stateUntil) {
         this.#stateUntil = 0;
@@ -627,6 +773,9 @@ export class Pet {
   };
 
   hide(): void {
+    clearTimeout(this.#scrollIdleTimer);
+    this.#scrollIdleTimer = 0;
+    this.#scrolling = false;
     this.#renderer.show(false);
     this.#stop();
     this.#invalid.stop();
@@ -645,6 +794,7 @@ export class Pet {
     if (this.#destroyed) return;
     this.#destroyed = true;
     this.#stop();
+    clearTimeout(this.#scrollIdleTimer);
     this.#runner.stop();
     this.#invalid.stop();
     this.#offRoute?.();

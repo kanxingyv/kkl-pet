@@ -2,7 +2,7 @@
 
 让一只卡通白鸟住进网页。它会走动、沿元素边缘攀爬、坐在卡片上、探头看输入框，可以被拖走扔掉。
 
-**所有位移都是连续的 walk / climb / fall，不存在瞬移。**
+**所有自主位移都是连续的 walk / climb / fall，不存在瞬移。** 仅有两处例外：滚动停下后一次性对齐到脚下表面的新位置（见「滚动时宠物不跟随内容」）；`prefers-reduced-motion` 下拖拽松手直接落地（见 `docs/api.md`）。
 
 ![走路循环](https://cdn.jsdelivr.net/gh/kanxingyv/kkl-pet@master/docs/demo-walk.gif)
 
@@ -10,7 +10,7 @@
 
 ## 特性
 
-- **不瞬移** — 位置只能沿位移段连续变化，代码里没有 `setPosition(target)` 这类兜底；单帧位移超限会触发 `PET_E_TELEPORT` 断言
+- **不瞬移** — 自主位置只能沿位移段连续变化，代码里没有 `setPosition(target)` 这类兜底；单帧位移超限会触发 `PET_E_TELEPORT` 断言（滚动结束后的表面重对齐、reduced-motion 拖拽落地除外）
 - **不碰表单** — `peek` 只蹲在输入框边框上探头，绝不 focus、绝不写入，验收脚本里有断言
 - **不受宿主 CSP 限制** — 样式走 constructable stylesheet 进 shadow root，`style-src 'self'` 也拦不住
 - **零运行时依赖** — 站内版与扩展产物各 50KB，无框架无库
@@ -70,9 +70,9 @@ src/
    ├─ machine.ts        表驱动状态机（非法转移会被拒绝并告警）
    ├─ brain.ts          行为决策（加权随机 + 冷却 + 失败黑名单）
    ├─ animator.ts       clip 播放与优先级
-   ├─ world/probe.ts    家具探测（DFS + 剪枝 + 预算 + 包含去重）
-   ├─ world/world.ts    表面集合、地面、左右墙、落点查找
-   ├─ nav/graph.ts      端口节点 + 有向边（walk / climb / fall）
+   ├─ world/probe.ts    家具探测（DFS + 剪枝 + 预算 + 包含去重；只收顶边可见的表面）
+   ├─ world/world.ts    表面集合、地面、左右墙、落点查找；重探按元素保留 surface id
+   ├─ nav/graph.ts      采样点 + 攀爬端口节点 + 有向边（walk / climb / fall）
    ├─ nav/dijkstra.ts   最短路径（代价单位 ms）
    ├─ nav/plan.ts       边序列 → 位移段，合并连续 walk
    ├─ nav/exec.ts       位移段执行器（严格连续，段末精确对齐）
@@ -93,7 +93,7 @@ shells/extension/      MV3 manifest 与图标
 
 - 同表面：线性链 walk
 - 上方 → 下方：fall（重力积分）
-- 下方 → 上方：climb（沿目标表面左右边缘，横移摊进攀爬时长）
+- 下方 → 上方：climb（在源/目标表面都能落脚的同一 x 上**竖直**攀爬；两边各插一个端口节点，不再从任意节点斜着滑到目标边缘）
 - 左右视口边缘：整条可攀爬的墙
 
 不可达的目标直接放弃，进 30 秒黑名单。代码里没有 `setPosition(target)` 这种兜底。
@@ -102,7 +102,13 @@ shells/extension/      MV3 manifest 与图标
 
 ### 滚动时宠物不跟随内容
 
-宠物是视口坐标系里的居民。站在某个表面上时每帧对齐该表面（骑乘 carry），表面滚走就立刻 fall——既不悬空也不"粘"在半空。
+宠物是视口坐标系里的居民。滚动 **过程中** 原地待命、不跟着页面滑；滚动停下（120ms 内没有新的 scroll 事件）后统一做三件事：
+
+1. 完整重探世界（新滚进来的表面可以站，滚走的表面移除；按元素保留 surface id，宠物不会「失去」自己的支撑面）
+2. 重建导航图
+3. 把宠物重新锚到支撑面：还站在卡片/整段上 → 一次性对齐到它的新位置；表面滚出视口 → 从当前位置连续 fall 到下方最近落点；走位途中被滚动打断 → 走的腿停在脚下表面，空中的腿改为下落
+
+这样既不悬空、也不「粘」在半空，更不会原地不动。
 
 ### 样式不受宿主 CSP 限制
 

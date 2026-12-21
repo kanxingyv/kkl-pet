@@ -24,7 +24,12 @@ interface SurfaceGroup {
  * 从世界模型建导航图。
  *
  * 节点是「表面上的采样点」，不是表面本身——这是正确性的关键：
- * 只有落在同一 x 上的两点才能靠 walk/climb 连起来，否则宠物会横飞。
+ * 只有落在同一 x 上的两点才能靠 walk/climb 连起来。
+ *
+ * 爬升（climb）必须在源表面与目标表面都能落脚的 x 上竖直爬：
+ * 旧实现让任意源节点斜着爬到目标边缘，水平位移可达几百像素、时长却只按 dy 算，
+ * 看起来像「斜着滑行」。现在会在两侧表面各插一个同 x 的端口节点，先沿源表面走到端口，再竖直上去；
+ * 所以 climb 腿 fromX === toX（可用区间几乎不重叠时最多相差 ~18px，仍接近竖直）。
  */
 export function buildGraph(world: World, opts: BuildOptions): NavGraph {
   const nodes: NavNode[] = [];
@@ -45,6 +50,25 @@ export function buildGraph(world: World, opts: BuildOptions): NavGraph {
   const walkMs = (dx: number) => (Math.abs(dx) / Math.max(1, opts.walkSpeed)) * 1000;
   const climbMs = (dy: number) => (Math.abs(dy) / Math.max(1, opts.climbSpeed)) * 1000;
 
+  const linkWalkPair = (surface: Surface, aId: number, aX: number, bId: number, bX: number): void => {
+    const y = surface.rect.y;
+    const cost = walkMs(bX - aX);
+    link(aId, bId, cost, {
+      type: "walk",
+      surfaceId: surface.id,
+      y,
+      fromX: aX,
+      toX: bX,
+    });
+    link(bId, aId, cost, {
+      type: "walk",
+      surfaceId: surface.id,
+      y,
+      fromX: bX,
+      toX: aX,
+    });
+  };
+
   // ── 1. 每个表面按固定间距采样，得到一组可落脚点 ──
   const groups: SurfaceGroup[] = [];
   for (const s of world.surfaces) {
@@ -55,30 +79,46 @@ export function buildGraph(world: World, opts: BuildOptions): NavGraph {
     bySurface.set(s.id, idx);
   }
 
+  /**
+   * 在某个表面上确保存在一个 x 处的节点（爬升的起爬端口）。
+   * 插入后按 x 排序接进该表面的 walk 链，并同步 bySurface 的节点索引表。
+   */
+  const ensureNode = (g: SurfaceGroup, rawX: number): number => {
+    const r = opts.bodyW / 2;
+    const lo = g.surface.rect.x + r;
+    const hi = rectRight(g.surface.rect) - r;
+    const mid = (g.surface.rect.x + rectRight(g.surface.rect)) / 2;
+    const x = Math.round((lo > hi ? mid : clamp(rawX, lo, hi)) * 100) / 100;
+
+    const { xs, idx } = g;
+    let loI = 0;
+    let hiI = xs.length;
+    while (loI < hiI) {
+      const m = (loI + hiI) >> 1;
+      if (xs[m] < x) loI = m + 1;
+      else hiI = m;
+    }
+    const near =
+      loI > 0 && (loI >= xs.length || Math.abs(xs[loI - 1] - x) <= Math.abs(xs[loI] - x)) ? loI - 1 : loI;
+    if (near < xs.length && Math.abs(xs[near] - x) <= 0.75) return idx[near];
+
+    const id = addNode(g.surface.id, x, g.surface.rect.y);
+    xs.splice(loI, 0, x);
+    idx.splice(loI, 0, id);
+    if (loI > 0) linkWalkPair(g.surface, idx[loI - 1], xs[loI - 1], id, x);
+    if (loI + 1 < xs.length) linkWalkPair(g.surface, id, x, idx[loI + 1], xs[loI + 1]);
+    bySurface.set(g.surface.id, idx);
+    return id;
+  };
+
   // ── 2. 同表面内部用线性链连接（相邻点相连，累计代价等价于直线） ──
   for (const g of groups) {
     for (let i = 0; i < g.idx.length - 1; i++) {
-      const a = nodes[g.idx[i]];
-      const b = nodes[g.idx[i + 1]];
-      const cost = walkMs(b.x - a.x);
-      link(a.id, b.id, cost, {
-        type: "walk",
-        surfaceId: g.surface.id,
-        y: a.y,
-        fromX: a.x,
-        toX: b.x,
-      });
-      link(b.id, a.id, cost, {
-        type: "walk",
-        surfaceId: g.surface.id,
-        y: b.y,
-        fromX: b.x,
-        toX: a.x,
-      });
+      linkWalkPair(g.surface, g.idx[i], g.xs[i], g.idx[i + 1], g.xs[i + 1]);
     }
   }
 
-  // ── 3. 跨表面：上方 → 下方为 fall，下方 → 上方为 climb ──
+  // ── 3. 跨表面：上方 → 下方为 fall，下方 → 上方为竖直 climb ──
   for (const from of groups) {
     for (const to of groups) {
       if (from === to) continue;
@@ -90,10 +130,10 @@ export function buildGraph(world: World, opts: BuildOptions): NavGraph {
       const goingDown = dy > 0;
       if (!goingDown && dy < -MAX_CLIMB_DY) continue;
 
-      for (const si of from.idx) {
-        const sx = nodes[si].x;
-
-        if (goingDown) {
+      if (goingDown) {
+        // 下落：从源表面每个采样点落到目标表面最近的节点（水平漂移有 MAX_X_GAP 上限）
+        for (const si of from.idx) {
+          const sx = nodes[si].x;
           const ti = nearestIndex(to, sx);
           if (ti < 0) continue;
           const tx = nodes[ti].x;
@@ -101,34 +141,50 @@ export function buildGraph(world: World, opts: BuildOptions): NavGraph {
 
           link(si, ti, 6 * dy + 350, {
             type: "fall",
+            surfaceId: to.surface.id,
             fromX: sx,
             fromY: from.surface.rect.y,
             toX: tx,
             toY: to.surface.rect.y,
           });
-          continue;
         }
+        continue;
+      }
 
-        // 向上爬：对齐目标表面的左右边缘。
-        // 爬到卡片正中间会像从卡片内部钻出来，贴边爬才像「扒着边上去」。
-        const r = opts.bodyW / 2;
-        const edgeX = pickNearestEdge(to.surface, sx, r);
-        const targetX = clamp(
-          edgeX,
-          from.surface.rect.x + r,
-          rectRight(from.surface.rect) - r
-        );
+      // 向上爬：候选 x = 两个表面各自可用区间的端点里落在对方区间内的那些。
+      // 这样目标边缘（左/右）和源表面能站人的边缘都会成为竖直起爬点。
+      const r = opts.bodyW / 2;
+      const f = from.surface.rect;
+      const t = to.surface.rect;
+      const sLo = f.x + r;
+      const sHi = rectRight(f) - r;
+      const tLo = t.x + r;
+      const tHi = rectRight(t) - r;
 
-        const ti = nearestIndex(to, targetX);
-        if (ti < 0) continue;
-        const tx = nodes[ti].x;
-        if (Math.abs(tx - targetX) > MAX_X_GAP) continue;
+      const xs: number[] = [];
+      for (const x of [tLo, tHi]) if (x >= sLo - 0.5 && x <= sHi + 0.5) xs.push(x);
+      for (const x of [sLo, sHi]) if (x >= tLo - 0.5 && x <= tHi + 0.5) xs.push(x);
+      if (xs.length === 0) {
+        // 可用区间几乎不重叠（矩形重叠够但站人区间还差几像素）：取重叠段中点，
+        // 两侧端口各自 clamp 到自己的边缘，横向最多差 ~18px，仍接近竖直。
+        xs.push((Math.max(sLo, tLo) + Math.min(sHi, tHi)) / 2);
+      }
 
-        link(si, ti, 20 * -dy + 180, {
+      const linked = new Set<string>();
+      for (const x of xs) {
+        const fromId = ensureNode(from, x);
+        const toId = ensureNode(to, x);
+        const key = `${fromId}:${toId}`;
+        if (linked.has(key)) continue;
+        linked.add(key);
+
+        const fromX = nodes[fromId].x;
+        const toX = nodes[toId].x;
+        link(fromId, toId, 20 * -dy + 180 + walkMs(toX - fromX), {
           type: "climb",
           surfaceId: to.surface.id,
-          fromX: sx,
-          toX: tx,
+          fromX,
+          toX,
           fromY: from.surface.rect.y,
           toY: to.surface.rect.y,
           dir: "up",
@@ -224,13 +280,6 @@ function sampleXs(s: Surface, bodyW: number): number[] {
   for (let x = left + STEP; x < right - 1; x += STEP) xs.push(x);
   if (right - xs[xs.length - 1] > 1) xs.push(right);
   return xs;
-}
-
-/** 目标表面两条可用边缘里离 x 更近的那条。 */
-function pickNearestEdge(s: Surface, x: number, r: number): number {
-  const left = s.rect.x + r;
-  const right = rectRight(s.rect) - r;
-  return Math.abs(left - x) <= Math.abs(right - x) ? left : right;
 }
 
 /** 二分找 x 最近的节点。表面节点的 xs 递增。 */

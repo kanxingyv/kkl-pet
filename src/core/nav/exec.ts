@@ -132,12 +132,14 @@ export class LegRunner {
           this.#y = leg.fromY;
           break;
         }
+        // 横移摊进攀爬时长里；图里基本都是竖直爬（dx=0）。即使有少量 dx，
+        // 时长也至少按步行速度算，不会为了对齐到顶在很短的攀爬里横冲一段。
         const dur = Math.max(
           MIN_DURATION_MS,
-          (Math.abs(leg.toY - leg.fromY) / Math.max(1, climbSpeed)) * 1000
+          (Math.abs(leg.toY - leg.fromY) / Math.max(1, climbSpeed)) * 1000,
+          (Math.abs(leg.toX - leg.fromX) / Math.max(1, walkSpeed)) * 1000
         );
         const p = Math.min(1, (this.#t - CLIMB_ENTER_MS) / dur);
-        // 横移摊进攀爬时长里：视觉上是斜着爬，而不是到顶后突然平移
         this.#x = leg.fromX + (leg.toX - leg.fromX) * p;
         this.#y = leg.fromY + (leg.toY - leg.fromY) * p;
         if (p >= 1) {
@@ -194,6 +196,7 @@ export class LegRunner {
     }
     if (leg.type === "walk") this.#surfaceId = leg.surfaceId;
     else if (leg.type === "climb") this.#surfaceId = leg.surfaceId;
+    else if (leg.type === "fall") this.#surfaceId = leg.surfaceId;
   }
 
   #next(): void {

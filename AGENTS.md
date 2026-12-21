@@ -14,20 +14,25 @@
 
 ### 1. 禁止瞬移
 
-**所有位置变化必须是连续的 walk / climb / fall 位移段。** 代码里不存在 `setPosition(target)` 这类兜底。
+**所有自主位置变化必须是连续的 walk / climb / fall 位移段。** 代码里不存在 `setPosition(target)` 这类兜底。
 
 实现方式：
 
 - 图节点是「表面上的采样点」，不是表面本身。只有同一 x 上的两点才能靠 walk / climb 连起来
 - 同表面：线性链 walk
 - 上方 → 下方：fall（重力积分）
-- 下方 → 上方：climb，**沿目标元素左右边缘**，横移摊进整个攀爬时长
+- 下方 → 上方：climb，在源/目标表面都能落脚的同一 x 上**竖直**攀爬（`graph.ts` 的 `ensureNode` 在两侧插端口节点）。不要退回「从任意源节点斜着爬到目标边缘」——横移几百像素、时长却只按 dy 算，就是用户报的「斜着走」
 - 左右视口边缘：整条可攀爬的墙
 - 不可达的目标**直接放弃**（进 30 秒黑名单），不是「想办法挪过去」
 
-`src/core/pet.ts` 的 `#tick` 里有防退化断言：任何一帧的单帧位移超过物理上限就报 `PET_E_TELEPORT`。这条断言抓到过真实的 bug（climb 到顶时横移 28px）。
+**两个写明的例外**：
 
-唯一的例外是 `prefers-reduced-motion` 用户拖拽松手后直接落地面——无障碍要求，写在 `docs/api.md`。
+- **滚动/缩放停下后的重对齐**（用户 2026-12-21 确认的期望行为）：宠物是视口居民，滚动期间原地待命；停下后若还站在某个表面上，一次性对齐到该表面的新位置——不这样做就是用户报的「原地不动」。表面滚出视口时仍是从当前位置连续 fall 到下一落点。滚动中被打断的空中腿也改为 fall
+- `prefers-reduced-motion` 用户拖拽松手后直接落地面（写在 `docs/api.md`）
+
+`src/core/pet.ts` 的 `#tick` 里有防退化断言：任何一帧的单帧位移超过物理上限就报 `PET_E_TELEPORT`。这条断言抓到过真实的 bug（climb 到顶时横移 28px）。它只看 runner 的位移段，滚动重对齐不走 runner。
+
+状态机：一条路径可能连续换腿（walk → climb → fall → walk），状态表必须允许这些互转、允许从 sit/peek/wave/sleep 被叫起来、允许任意状态落/掉；同一个状态重复 `set` 要静默忽略（tick 每帧都在设）。以前表太窄，出现「sit 状态在往下掉」「fall 后卡在 fall clip」和几千条非法转移告警。
 
 ### 2. 样式不能靠 `<style>` 或内联 style
 
@@ -51,12 +56,12 @@ src/
 ├─ entry/extension.ts   MV3 content script 壳
 └─ core/
    ├─ pet.ts            编排器，全库唯一跑 rAF 的地方
-   ├─ machine.ts        表驱动状态机（非法转移会拒绝并 warn）
+   ├─ machine.ts        表驱动状态机（非法转移会拒绝并 warn；同状态重复 set 静默忽略）
    ├─ brain.ts          行为决策（加权随机 + 冷却 + 失败黑名单）
    ├─ animator.ts       clip 播放与优先级
-   ├─ world/probe.ts    家具探测（DFS + 剪枝 + 预算 + 包含去重）
-   ├─ world/world.ts    表面集合、地面、左右墙、落点查找
-   ├─ nav/graph.ts      端口节点 + 有向边
+   ├─ world/probe.ts    家具探测（DFS + 剪枝 + 预算 + 包含去重；只收顶边在视口内的表面）
+   ├─ world/world.ts    表面集合、地面、左右墙、落点查找；重探按元素保留 surface id
+   ├─ nav/graph.ts      采样点 + 攀爬端口节点 + 有向边（walk / climb / fall）
    ├─ nav/dijkstra.ts   最短路径（代价单位 ms，不是 px）
    ├─ nav/plan.ts       边序列 → 位移段，合并连续 walk
    ├─ nav/exec.ts       位移段执行器（严格连续，段末精确对齐）
@@ -86,6 +91,7 @@ node tools/verify.mjs http://127.0.0.1:5180/ out.png 1440 900
 node tools/verify-nav.mjs      # 导航、路径、零瞬移
 node tools/verify-behavior.mjs # 15 秒自动行为 + 拖拽 + 表单安全
 node tools/verify-site.mjs     # 三档宽度 + Alt+P + 持久化
+node tools/verify-scroll.mjs http://127.0.0.1:5181/  # 滚动对齐/表面滚走/打断行走/竖直攀爬（先起 serve-web）
 node tools/verify-ext.mjs      # 装扩展实测（会弹真实浏览器窗口）
 
 node scripts/sync-to-web.mjs   # 同步到 ../kkl-web/assets/pet/
@@ -120,6 +126,12 @@ QA 会检查脚底漂移，阈值按动作区分（`07-qa.mjs` 的 `LIMITS`）�
 | 服务器上旧文件删不掉 | install 脚本只覆盖不删除 | 手工 `rm -rf` |
 | 首屏出现两只鸟 | 宠物初始位置与主站海报同侧 | 改成底部中偏右（`viewW * 0.72`） |
 | 窄屏宠物压住正文 | 162px 在 390 屏上占 1/4 | `displayHeight = min(162, innerWidth * 0.24)` |
+| 走路像斜着滑 | 攀爬边从任意源节点连到目标边缘，dx 可达几百像素，时长却只按 dy 算 | 只在两侧都能落脚的同一 x 插端口节点，竖直 climb；exec 时长也兜底计入 dx |
+| 滚动后原地不动 / 半空冻结 / 莫名掉落 | 结构重探换了新 surface id，宠物 `#surfaceId` 失效；`onFinished` 用旧坐标 `supportAt` 猜表面 | `World.refresh` 按元素复用 id；`onFinished` 用 `snap.surfaceId`；滚动 settle 后统一重探并重锚 |
+| 坐着/走路时错播 fall，告警刷屏 | 状态表没覆盖多腿序列与 sit 起身；同状态 set 也报非法 | 允许 walk/climb/fall 互转、任意状态 fall/idle；同状态静默 |
+| 滚动时宠物一小段一小段被拽 | 100ms 节流对齐，滚动过程中反复改 y | 改成 120ms settle 防抖；滚动中停腿待命，停下后一次性对齐（见 `verify-scroll.mjs`） |
+| 宠物爬到屏幕外 | 探测放进顶边已滚出屏幕上方的元素（y 为负） | probe / sync 只收顶边在 `[0, viewH)` 的表面 |
+| 滚动中行走被无关 DOM 变动打断 | 结构刷新（哪怕只是别的元素改 class/style）也当成几何变化停腿 | `refreshWorld` 只标记 `#pendingReconcile`，走完再对齐；只有滚动/缩放 settle 才打断 |
 
 ## 约定
 
